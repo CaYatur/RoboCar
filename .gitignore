@@ -1,0 +1,26 @@
+# --- Derleme çıktıları ---
+/Android/build/
+/Android/app/build/
+build/
+.gradle/
+
+# --- Makineye özel yerel ayar (SDK yolu içerir) ---
+local.properties
+
+# --- İmza anahtarı ---
+keystore/
+
+# --- Derleme/araç çıktıları ---
+*.apk
+*.dex
+*.ap_
+*.class
+
+# --- IDE ---
+.idea/
+*.iml
+.vscode/
+
+# --- İşletim sistemi ---
+Thumbs.db
+.DS_Store
