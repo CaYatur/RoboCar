@@ -1,5 +1,5 @@
 /* ============================================================================
-   Kozalabb RoboHockey - DualSense (PS5) Doğrudan Bluetooth + ADAPTIVE TRIGGER
+   CaYaDev RoboHockey - DualSense (PS5) Doğrudan Bluetooth + ADAPTIVE TRIGGER
    ----------------------------------------------------------------------------
    - WiFi/AP/UDP yok. Kumanda ESP32'ye doğrudan, KABLOSUZ (Bluepad32 / dahili BT).
    - Sürüş (YARIŞ/ARCADE): R2 = ileri gaz, L2 = geri/fren, sol çubuk X = direksiyon.
@@ -33,6 +33,7 @@
 extern "C" {
   #include <btstack_run_loop.h>
   #include <uni_hid_device.h>
+  #include <uni_utils.h>                 // uni_crc32_le: DS5 raporu için Bluepad32'nin KENDİ CRC'si
   #include <parser/uni_hid_parser_ds5.h>
 }
 
@@ -82,13 +83,17 @@ const int MOTOR_DEADZONE = 25;
 
 // Ayarlanabilir hız limiti (D-pad ↑/↓)
 int speedLimit          = 170;
-const int LIMIT_MIN     = 90;
+const int LIMIT_MIN     = 40;
 const int LIMIT_MAX     = 255;
 const int LIMIT_STEP    = 16;
 
+// BOOST (○) maksimum hızı — KODDAN ayarla (90..255). Boost SADECE hızı artırır;
+// titreşim, tetik ve mod R2 (ileri) ile BİREBİR AYNIDIR.
+int boostLimit = 255;
+
 // Ayarlanabilir dönüş (direksiyon) hızı (D-pad ←/→)
-int steerLimit          = 200;
-const int STEER_MIN     = 70;
+int steerLimit          = 60;
+const int STEER_MIN     = 40;
 const int STEER_LIM_MAX = 255;
 const int STEER_STEP    = 16;
 
@@ -110,7 +115,15 @@ uint8_t sLbR = 255, sLbG = 255, sLbB = 255;
 volatile uint8_t dWeak = 0, dStrong = 0;
 uint8_t sWeak = 255, sStrong = 255;
 unsigned long lastRumbleSend = 0;
-const unsigned long RUMBLE_REFRESH_MS = 200;
+volatile uint8_t rumbleResend = 0;               // STOP komutunu paket kaybına karşı yineleme sayacı
+// ÖNEMLİ (iki sorunun kökü):
+// 1) play_dual_rumble HER çağrıda aktüatörü yeniden tetikler (ramp). Aynı değeri sık göndermek
+//    ~5Hz şiddet dalgalanması yaratır -> sabit değerde TEKRAR GÖNDERME.
+// 2) Boost'ta gaz tam dipte SABİTLENDİĞİ için değer değişmez -> yeniden gönderim olmaz; eğer
+//    duration kısaysa komut dolar ve titreşim DURUR. ÇÖZÜM: duration'ı çok uzun tut (60sn).
+//    Tek komut tüm sürüş boyunca canlı kalır; değer değişince zaten yeni komut gider.
+const unsigned long RUMBLE_REFRESH_MS  = 55000;  // failsafe canlı-tutma (duration dolmadan tazele)
+const unsigned long RUMBLE_DURATION_MS = 60000;  // tek komutun ömrü -> sabit gazda bile durmaz
 volatile uint8_t dPlayerMask = 0x01;
 uint8_t sPlayerMask = 0xFF;
 
@@ -159,7 +172,10 @@ bool prevCross = false, prevL1 = false, prevR1 = false;
 volatile bool silentMode = false;
 bool prevMute = false;
 #if ENABLE_MIC_LED
-volatile bool micLedDirty = false;
+volatile uint8_t micLedResend = 0;   // >0 ise mic LED raporu tekrar gönderilir (BT paket kaybına dayanıklı)
+const uint8_t    MIC_LED_RESENDS = 4;
+unsigned long    lastMicAssert = 0;  // sessiz mod açıkken ışığı periyodik tazeleme (güvenlik ağı)
+const unsigned long MIC_ASSERT_MS = 1500;
 #endif
 
 #if ENABLE_ADAPTIVE_TRIGGERS
@@ -179,6 +195,9 @@ void onConnectedController(ControllerPtr ctl) {
     sLbR = sLbG = sLbB = 255;            // tüm çıkışları yeniden gönder
     sWeak = sStrong = 255;
     sPlayerMask = 0xFF; dPlayerMask = 0x01;
+#if ENABLE_MIC_LED
+    micLedResend = MIC_LED_RESENDS;    // bağlantıda mic LED durumunu yeniden uygula
+#endif
 #if ENABLE_ADAPTIVE_TRIGGERS
     trigInit = false; trigLDirty = trigRDirty = false;
 #endif
@@ -202,6 +221,15 @@ void onDisconnectedController(ControllerPtr ctl) {
 // ============================================================================
 void setup() {
   Serial.begin(115200);
+  delay(300);
+  Serial.println();
+  Serial.println("==================================================");
+  Serial.println(" RoboHockey DualSense FW v12");
+  Serial.println(" - R2/L2 + boost: HEPSI ayni titresim");
+  Serial.println(" - boost hizi KODDAN: boostLimit (0..255)");
+  Serial.printf (" - boostLimit = %d\n", boostLimit);
+  Serial.println(" Bu satiri goruyorsan YENI kod yuklu demektir.");
+  Serial.println("==================================================");
 
   pinMode(LEFT_MOTOR_FWD, OUTPUT);  pinMode(LEFT_MOTOR_BWD, OUTPUT);
   pinMode(RIGHT_MOTOR_FWD, OUTPUT); pinMode(RIGHT_MOTOR_BWD, OUTPUT);
@@ -296,13 +324,13 @@ void handleController(ControllerPtr ctl) {
     silentMode = !silentMode;
     Serial.printf("Sessiz mod: %s\n", silentMode ? "ACIK" : "kapali");
 #if ENABLE_MIC_LED
-    micLedDirty = true;
+    micLedResend = MIC_LED_RESENDS;    // birkaç kez gönder -> tek paket düşse de LED kesin değişir
 #endif
   }
   prevMute = mute;
 
   bool boost = ctl->b();               // ○ = turbo
-  int  cap   = boost ? MAX_SPEED : speedLimit;
+  int  cap   = boost ? boostLimit : speedLimit;   // boost hızı ayarlanabilir (○ + D-pad ↑/↓)
 
   if (boost && !prevBoost)      { boostFxType = 1; boostFxStart = now; }
   else if (!boost && prevBoost) { boostFxType = 2; boostFxStart = now; }
@@ -321,12 +349,13 @@ void handleController(ControllerPtr ctl) {
   bool stall  = (fwd > 200 && rev > 200);
   bool moving = (abs(left) > MOTOR_DEADZONE || abs(right) > MOTOR_DEADZONE);
 
-  if (stall)                                currentState = ST_STALL;
-  else if (!moving)                         currentState = ST_IDLE;
-  else if (boost && speed > MOTOR_DEADZONE) currentState = ST_BOOST;
-  else if (speed > MOTOR_DEADZONE)          currentState = ST_FORWARD;
-  else if (speed < -MOTOR_DEADZONE)         currentState = ST_REVERSE;
-  else                                      currentState = ST_TURNING;
+  // ○ (boost) SADECE hızı artırır (cap). Mod/titreşim/tetik R2 (ileri) ile BİREBİR AYNI:
+  // ayrı ST_BOOST durumu YOK -> boost basmak titreşim ve modu hiç değiştirmez, sadece hızlandırır.
+  if (stall)                        currentState = ST_STALL;
+  else if (!moving)                 currentState = ST_IDLE;
+  else if (speed > MOTOR_DEADZONE)  currentState = ST_FORWARD;
+  else if (speed < -MOTOR_DEADZONE) currentState = ST_REVERSE;
+  else                              currentState = ST_TURNING;
 
   robotSur(left, right);
 
@@ -365,6 +394,13 @@ void stopMotors() {
 //  GÖRSEL + HEDEF ÇIKIŞ HESABI (BT göndermez)
 // ============================================================================
 void computeVisuals(unsigned long now) {
+#if ENABLE_MIC_LED
+  // Güvenlik ağı: sessiz mod açıkken mic LED'i periyodik tazele (sönerse tekrar yak).
+  if (silentMode && (now - lastMicAssert > MIC_ASSERT_MS)) {
+    micLedResend = 2;
+    lastMicAssert = now;
+  }
+#endif
   if (now - lastVis < VIS_REFRESH_MS) return;
   lastVis = now;
 
@@ -373,10 +409,12 @@ void computeVisuals(unsigned long now) {
 
   int mag = 0;
   if (myController && myController->isConnected()) {
-    int spd = constrain(map((long)myController->throttle() - myController->brake(),
-                            -1023, 1023, -MAX_SPEED, MAX_SPEED), -255, 255);
-    int str = map(myController->axisX(), -512, 511, -steerLimit, steerLimit);
-    mag = max(abs(spd), abs(str));
+    // Titreşim şiddeti: R2, L2 veya direksiyondan HANGİSİ büyükse o (birbirini götürmez).
+    // Böylece L2 (geri/fren) titreşimi R2 (ileri) ile BİREBİR AYNI olur; boost da değiştirmez.
+    int thr = map(myController->throttle(), 0, 1023, 0, 255);   // R2
+    int brk = map(myController->brake(),    0, 1023, 0, 255);   // L2 //brake()
+    int str = abs(map(myController->axisX(), -512, 511, -steerLimit, steerLimit));
+    mag = max(max(thr, brk), str);
   }
 
   uint8_t r = 0, g = 0, b = 0;
@@ -399,7 +437,7 @@ void computeVisuals(unsigned long now) {
       case ST_DISCONNECTED: { uint8_t v = 40 + breath / 3; r = v; break; }
       case ST_IDLE:         { uint8_t v = 30 + breath / 2; b = v; break; }
       case ST_FORWARD:      g = map(mag, 0, 255, 80, 255); break;
-      case ST_REVERSE: { uint8_t v = (pulse > 128) ? 255 : 40; r = v; g = (v == 255) ? 90 : 15; break; }
+      case ST_REVERSE:      r = 255; g = 90; b = 0; break;
       case ST_TURNING:      g = map(mag, 0, steerLimit, 60, 200); b = map(mag, 0, steerLimit, 120, 255); break;
       case ST_BOOST:        { uint8_t v = (pulse > 128) ? 255 : 120; r = v; g = (uint8_t)(v / 3); b = v; break; }
       case ST_STALL:        r = 255; g = 40; break;
@@ -424,28 +462,31 @@ void computeEngineHaptics(unsigned long now, int mag, uint8_t& weak, uint8_t& st
   weak = 0; strong = 0;
   if (silentMode) return;              // sessiz mod: hiç titreşim yok
 
-  if (boostFxType != 0) {
-    unsigned long e = now - boostFxStart;
-    if (e < BOOST_FX_MS) {
-      if (boostFxType == 1) { strong = map(e, 0, BOOST_FX_MS, 70, 255); weak = map(e, 0, BOOST_FX_MS, 40, 180); }
-      else                  { strong = map(e, 0, BOOST_FX_MS, 220, 0);  weak = map(e, 0, BOOST_FX_MS, 150, 0); }
-      return;
-    }
-    boostFxType = 0;
-  }
-
   switch (currentState) {
-    case ST_IDLE:    weak = 0; strong = 0; break;        // boşta kapalı
-    case ST_FORWARD:
-    case ST_REVERSE:                                     // geri de ileri gibi: SABİT, hıza orantılı
-      weak   = map(mag, 0, 255, 45, 150);
-      strong = map(mag, 0, 255, 10, 75);
+    case ST_IDLE:
+      weak = 0; strong = 0;                              // boşta tamamen sessiz
       break;
-    // boost = tam gaz forward'ın AYNI karakteri (weak ağırlıklı) ama daha güçlü
-    case ST_BOOST:   weak = 255; strong = 140; break;
-    case ST_TURNING: weak = map(mag, 0, steerLimit, 30, 90); break;
-    case ST_STALL:   weak = 70; strong = 230; break;
-    default:         weak = 0; strong = 0; break;
+
+    case ST_FORWARD:
+    case ST_REVERSE:
+    case ST_BOOST:
+      // NORMAL + BOOST: AYNI titreşim. Harekette hafif, hıza orantılı (küçük motor ağırlıklı).
+      // Boost ayrı bir "ağır motor" hissi vermez; normal hareketle aynı seviyede kalır (istenen).
+      weak   = map(mag, 0, 255, 35, 120);                // hafif, hıza orantılı
+      strong = map(mag, 0, 255, 0, 35);                  // ağır motor çok az
+      break;
+
+    case ST_TURNING:
+      weak = map(mag, 0, steerLimit, 25, 85); strong = 0; // dönüşte sadece hafif tık
+      break;
+
+    case ST_STALL:
+      weak = 80; strong = 245;                            // takılma: sert, ağır uyarı
+      break;
+
+    default:
+      weak = 0; strong = 0;
+      break;
   }
 }
 
@@ -481,28 +522,51 @@ typedef struct __attribute__((packed)) {
 // uni_hid_device_send_intr_report header'da bildirilmemişse aç:
 extern "C" void uni_hid_device_send_intr_report(uni_hid_device_t* d, const uint8_t* r, uint16_t len);
 
-static uint32_t ds5Crc32(const uint8_t* data, size_t len) {
-  uint32_t c = 0xFFFFFFFFu;
-  for (size_t i = 0; i < len; i++) {
-    c ^= data[i];
-    for (int j = 0; j < 8; j++) c = (c >> 1) ^ (0xEDB88820u & (uint32_t)(-(int32_t)(c & 1)));
-  }
-  return ~c;
+// --- Bluepad32 DS5 örneğinin (ds5_instance_t) parser_data içindeki BAŞ düzeni ---
+// Bluepad32: get_ds5_instance(d) == (ds5_instance_t*)&d->parser_data[0].
+// DualSense, BT çıkış raporlarında SIRA NUMARASINI (seq) takip eder ve sıra-dışı
+// raporu YOK SAYAR. Bluepad32 her gönderimde kendi output_seq'ini artırır; bizim
+// mic raporumuz ayrı sayaç kullanırsa rapor sıra-dışı kalır ve LED hiç yanmaz.
+// Çözüm: Bluepad32'nin GÜNCEL output_seq değerini OKUYUP aynısını kullanmak.
+// (Sadece okuruz, yazmayız: yanlış offset bile veriyi bozmaz; ayrıca tekrar
+//  gönderimlerde sayaç değişmediği için paket kaybına da dayanıklı olur.)
+// Aşağıdaki yapı, output_seq'in offset'ini derleyiciye doğru hesaplatmak için
+// ds5_instance_t'nin yalnızca baş kısmını birebir taklit eder.
+typedef struct {
+  btstack_timer_source_t rumble_timer_duration;
+  btstack_timer_source_t rumble_timer_delayed_start;
+  uint32_t rumble_state;                // ds5_state_rumble_t (enum = 4 bayt)
+  uint16_t rumble_weak_magnitude;
+  uint16_t rumble_strong_magnitude;
+  uint16_t rumble_duration_ms;
+  uint8_t  output_seq;                  // ← ihtiyacımız olan alan
+} Ds5InstanceHead;
+
+static inline uint8_t ds5ReadOutputSeq(uni_hid_device_t* d) {
+  return ((const Ds5InstanceHead*)d->parser_data)->output_seq & 0x0F;
 }
 
-static uint8_t micSeq = 0;
 void sendMicLedRaw(uni_hid_device_t* d, bool on) {
+  uint8_t seq = ds5ReadOutputSeq(d);
   Ds5OutReport out;
   memset(&out, 0, sizeof(out));
   out.transaction_type = 0xA2;          // (DATA<<4)|OUTPUT
   out.report_id = 0x31;
   out.tag = 0x10;
-  out.seq_tag = (uint8_t)(micSeq << 4);
-  if (++micSeq >= 15) micSeq = 0;
+  out.seq_tag = (uint8_t)(seq << 4);    // Bluepad32 ile AYNI sıra
   out.valid_flag1 = 0x01;               // MIC_MUTE_LED_CONTROL_ENABLE
   out.mute_button_led = on ? 1 : 0;     // 1=yanık, 0=sönük
-  out.crc32 = ds5Crc32((uint8_t*)&out, sizeof(out) - 4);
+  // CRC'yi Bluepad32'nin KENDİ fonksiyonuyla hesapla (elle yazılan sürüm farklı sonuç
+  // verebilir; bu fonksiyon lightbar/rumble'da KANITLI çalışıyor).
+  out.crc32 = ~uni_crc32_le(0xFFFFFFFFu, (const uint8_t*)&out, sizeof(out) - 4);
   uni_hid_device_send_intr_report(d, (uint8_t*)&out, (uint16_t)sizeof(out));
+
+  // Teşhis: sadece durum değişince yaz (spam yok). seq 0..14 arası değişmeli.
+  static int lastDbg = -1;
+  if ((int)on != lastDbg) {
+    Serial.printf("[MIC] LED %s gonderildi (seq=%u)\n", on ? "ON" : "off", seq);
+    lastDbg = on;
+  }
 }
 #endif  // ENABLE_MIC_LED
 
@@ -513,7 +577,7 @@ void outApplyCb(void* ctx) {
   unsigned long now = millis();
 
 #if ENABLE_MIC_LED
-  if (micLedDirty) { sendMicLedRaw(d, silentMode); micLedDirty = false; return; }
+  if (micLedResend > 0) { sendMicLedRaw(d, silentMode); micLedResend--; return; }
 #endif
 
 #if ENABLE_ADAPTIVE_TRIGGERS
@@ -531,8 +595,12 @@ void outApplyCb(void* ctx) {
   }
   bool rumbleChanged = (dWeak != sWeak || dStrong != sStrong);
   bool rumbleRefresh = (now - lastRumbleSend >= RUMBLE_REFRESH_MS) && (dWeak > 0 || dStrong > 0);
-  if (rumbleChanged || rumbleRefresh) {
-    uni_hid_parser_ds5_play_dual_rumble(d, 0, RUMBLE_REFRESH_MS + 100, dWeak, dStrong);
+  if (rumbleChanged || rumbleRefresh || rumbleResend > 0) {
+    uni_hid_parser_ds5_play_dual_rumble(d, 0, RUMBLE_DURATION_MS, dWeak, dStrong);
+    // Değer değiştiyse: STOP (0,0) ise paket kaybına karşı yinele; değilse yinelemeyi sıfırla.
+    // Aynı değerde tekrar GÖNDERME (yineleme yok) -> sabit/dalgalanmasız titreşim.
+    if (rumbleChanged) rumbleResend = (dWeak == 0 && dStrong == 0) ? 3 : 0;
+    else if (rumbleResend > 0) rumbleResend--;
     sWeak = dWeak; sStrong = dStrong; lastRumbleSend = now; return;
   }
 }
@@ -547,14 +615,14 @@ void requestOutput(unsigned long now) {
   bool rumbleRefresh = (now - lastRumbleSend >= RUMBLE_REFRESH_MS) && (dWeak > 0 || dStrong > 0);
   bool pending =
 #if ENABLE_MIC_LED
-      micLedDirty ||
+      (micLedResend > 0) ||
 #endif
 #if ENABLE_ADAPTIVE_TRIGGERS
       trigLDirty || trigRDirty ||
 #endif
       (dLbR != sLbR || dLbG != sLbG || dLbB != sLbB) ||
       (dPlayerMask != sPlayerMask) ||
-      (dWeak != sWeak || dStrong != sStrong) || rumbleRefresh;
+      (dWeak != sWeak || dStrong != sStrong) || rumbleRefresh || (rumbleResend > 0);
 
   if (!pending) return;
 
@@ -571,8 +639,8 @@ void requestOutput(unsigned long now) {
 // ============================================================================
 #if ENABLE_ADAPTIVE_TRIGGERS
 void updateDesiredTriggers(DriveState st, int fwd, int rev) {
-  int tb = fwd / 256;
-  int bb = rev / 256;
+  int tb = fwd / 128;                  // 0..7: gaz derinliği -> direnç kademesi
+  int bb = rev / 128;
 
   ds5_adaptive_trigger_effect_t off = ds5_new_adaptive_trigger_effect_off();
   ds5_adaptive_trigger_effect_t L = off, R = off;
@@ -581,17 +649,19 @@ void updateDesiredTriggers(DriveState st, int fwd, int rev) {
   switch (st) {
     case ST_IDLE:
     case ST_TURNING:
-      R = ds5_new_adaptive_trigger_effect_feedback(0, 2);
-      L = ds5_new_adaptive_trigger_effect_feedback(0, 3);
+      R = ds5_new_adaptive_trigger_effect_feedback(0, 2);     // rölanti: hafif yumuşak direnç
+      L = ds5_new_adaptive_trigger_effect_feedback(0, 2);
       break;
     case ST_FORWARD:
-      R = ds5_new_adaptive_trigger_effect_feedback(0, constrain(5 + tb, 5, 8));
-      break;
-    case ST_BOOST:
-      R = ds5_new_adaptive_trigger_effect_weapon(2, 8, 8);
+      R = ds5_new_adaptive_trigger_effect_feedback(0, constrain(4 + tb, 4, 8));
       break;
     case ST_REVERSE:
-      L = ds5_new_adaptive_trigger_effect_feedback(0, constrain(5 + bb, 5, 8));
+      L = ds5_new_adaptive_trigger_effect_feedback(0, constrain(4 + bb, 4, 8));
+      break;
+    case ST_BOOST:
+      // Boost tetik hissini DEĞİŞTİRMEZ: yöne göre forward/reverse ile AYNI feedback.
+      if (fwd >= rev) R = ds5_new_adaptive_trigger_effect_feedback(0, constrain(4 + tb, 4, 8));  // ileri -> R2
+      else            L = ds5_new_adaptive_trigger_effect_feedback(0, constrain(4 + bb, 4, 8));  // geri  -> L2
       break;
     case ST_STALL:
       R = ds5_new_adaptive_trigger_effect_vibration(0, 8, 10);
