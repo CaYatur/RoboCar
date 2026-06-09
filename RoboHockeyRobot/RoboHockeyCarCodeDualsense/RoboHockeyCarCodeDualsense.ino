@@ -1,5 +1,5 @@
 /* ============================================================================
-   CaYaDev RoboHockey - DualSense (PS5) Doğrudan Bluetooth + ADAPTIVE TRIGGER
+   CaYaDev RoboHockey - DualSense (PS5) + DualShock4 (PS4) Doğrudan Bluetooth
    ----------------------------------------------------------------------------
    - WiFi/AP/UDP yok. Kumanda ESP32'ye doğrudan, KABLOSUZ (Bluepad32 / dahili BT).
    - Sürüş (YARIŞ/ARCADE): R2 = ileri gaz, L2 = geri/fren, sol çubuk X = direksiyon.
@@ -22,6 +22,10 @@
    KURULUM: "esp32_bluepad32" kart paketi + Adafruit_NeoPixel.
    NOT: DualSense HOPARLÖRÜ Bluepad32'de desteklenmiyor; "motor sesi" haptikle verilir.
    ADAPTIVE TRIGGER'ı kapatmak istersen ENABLE_ADAPTIVE_TRIGGERS = 0 yap.
+   DUALSHOCK4 (PS4): Aynı kodla bağlanır. Bağlantıda kumanda tipi algılanır.
+   DS4'te adaptive trigger, mic-LED ve player-LED YOKTUR -> bu çıkışlar otomatik
+   atlanır; lightbar + rumble + sürüş + buzzer DS4'te de tam çalışır. DualSense
+   (DS5) davranışı HİÇ değişmez.
    DONANIM UYARISI: GPIO12 (LEFT_MOTOR_EN) strapping pin.
    ============================================================================ */
 
@@ -35,6 +39,7 @@ extern "C" {
   #include <uni_hid_device.h>
   #include <uni_utils.h>                 // uni_crc32_le: DS5 raporu için Bluepad32'nin KENDİ CRC'si
   #include <parser/uni_hid_parser_ds5.h>
+  #include <parser/uni_hid_parser_ds4.h>  // DualShock4: lightbar + rumble (DS5 dışı uyumluluk)
 }
 
 #define ENABLE_ADAPTIVE_TRIGGERS  1
@@ -106,6 +111,16 @@ enum DriveState {
 DriveState currentState = ST_DISCONNECTED;
 
 ControllerPtr myController = nullptr;
+
+// ----------------------------------------------------------------------------
+//  BAĞLI KUMANDA TİPİ
+//  DualSense (PS5): tüm özellikler. DualShock4 (PS4): yalnız lightbar + rumble.
+//  Tip bağlantıda ctl->getModel() ile belirlenir. DS5'e özel çıkışlar (adaptive
+//  trigger, mic-LED, player-LED) isDS5() ile koşullanır -> DS4'e DS5 raporu gitmez.
+// ----------------------------------------------------------------------------
+enum CtlKind { CTL_NONE = 0, CTL_DS5, CTL_DS4 };
+volatile CtlKind ctlKind = CTL_NONE;
+static inline bool isDS5() { return ctlKind == CTL_DS5; }
 
 // ----------------------------------------------------------------------------
 //  HEDEF ÇIKIŞLAR (loop yazar) / SON GÖNDERİLEN (callback günceller)
@@ -191,12 +206,15 @@ bool trigInit = false;
 void onConnectedController(ControllerPtr ctl) {
   if (myController == nullptr) {
     myController = ctl;
-    Serial.println("DualSense baglandi!");
+    // Tip algıla: PS4 -> DualShock4 (sınırlı), diğer her şey -> DualSense yolu.
+    ctlKind = (ctl->getModel() == k_eControllerType_PS4Controller) ? CTL_DS4 : CTL_DS5;
+    Serial.printf("Kumanda baglandi: %s [%s]\n", ctl->getModelName().c_str(),
+                  isDS5() ? "DualSense - tam ozellik" : "DualShock4 - lightbar+rumble");
     sLbR = sLbG = sLbB = 255;            // tüm çıkışları yeniden gönder
     sWeak = sStrong = 255;
     sPlayerMask = 0xFF; dPlayerMask = 0x01;
 #if ENABLE_MIC_LED
-    micLedResend = MIC_LED_RESENDS;    // bağlantıda mic LED durumunu yeniden uygula
+    if (isDS5()) micLedResend = MIC_LED_RESENDS;   // mic LED yalnız DualSense'te
 #endif
 #if ENABLE_ADAPTIVE_TRIGGERS
     trigInit = false; trigLDirty = trigRDirty = false;
@@ -209,7 +227,8 @@ void onConnectedController(ControllerPtr ctl) {
 void onDisconnectedController(ControllerPtr ctl) {
   if (myController == ctl) {
     myController = nullptr;
-    Serial.println("DualSense baglantisi koptu.");
+    ctlKind = CTL_NONE;
+    Serial.println("Kumanda baglantisi koptu.");
 #if ENABLE_ADAPTIVE_TRIGGERS
     trigInit = false; trigLDirty = trigRDirty = false;
 #endif
@@ -224,7 +243,8 @@ void setup() {
   delay(300);
   Serial.println();
   Serial.println("==================================================");
-  Serial.println(" RoboHockey DualSense FW v12");
+  Serial.println(" RoboHockey DualSense + DualShock4 FW v13");
+  Serial.println(" - DualSense: tam ozellik | DualShock4: lightbar+rumble");
   Serial.println(" - R2/L2 + boost: HEPSI ayni titresim");
   Serial.println(" - boost hizi KODDAN: boostLimit (0..255)");
   Serial.printf (" - boostLimit = %d\n", boostLimit);
@@ -252,7 +272,7 @@ void setup() {
   BP32.setup(&onConnectedController, &onDisconnectedController);
   BP32.enableVirtualDevice(false);
 
-  Serial.println("Kozalabb RoboHockey - DualSense modu hazir. Kumandayi eslestir.");
+  Serial.println("RoboHockey hazir. DualSense veya DualShock4 kumandayi eslestir.");
 }
 
 // ============================================================================
@@ -360,7 +380,7 @@ void handleController(ControllerPtr ctl) {
   robotSur(left, right);
 
 #if ENABLE_ADAPTIVE_TRIGGERS
-  updateDesiredTriggers(currentState, fwd, rev);
+  if (isDS5()) updateDesiredTriggers(currentState, fwd, rev);   // adaptive trigger yalnız DualSense
 #endif
 }
 
@@ -396,7 +416,7 @@ void stopMotors() {
 void computeVisuals(unsigned long now) {
 #if ENABLE_MIC_LED
   // Güvenlik ağı: sessiz mod açıkken mic LED'i periyodik tazele (sönerse tekrar yak).
-  if (silentMode && (now - lastMicAssert > MIC_ASSERT_MS)) {
+  if (isDS5() && silentMode && (now - lastMicAssert > MIC_ASSERT_MS)) {
     micLedResend = 2;
     lastMicAssert = now;
   }
@@ -494,11 +514,20 @@ void computeEngineHaptics(unsigned long now, int mag, uint8_t& weak, uint8_t& st
 //  BTstack GÖREVİNDE çalışan ÇIKIŞ GÖNDERİCİ (her çağrıda TEK rapor)
 //  Öncelik: tetikL > tetikR > lightbar > player LED > rumble
 // ============================================================================
-static uni_hid_device_t* findDualSense() {
+// DualSense (PS5) VEYA DualShock4 (PS4) cihazını bulur. Önce Bluepad32'nin
+// algıladığı controller_type'a bakarız (klon/varyantlara dayanıklı); tutmazsa
+// Sony VID + bilinen PID'lere düşeriz (DualSense Edge dahil).
+static uni_hid_device_t* findController() {
   for (int i = 0; i < 4; i++) {
     uni_hid_device_t* d = uni_hid_device_get_instance_for_idx(i);
-    if (d && d->vendor_id == 0x054c &&
-        (d->product_id == 0x0ce6 || d->product_id == 0x0df2)) return d;
+    if (!d) continue;
+    bool match = (d->controller_type == k_eControllerType_PS5Controller ||
+                  d->controller_type == k_eControllerType_PS4Controller);
+    if (!match && d->vendor_id == 0x054c &&
+        (d->product_id == 0x0ce6 || d->product_id == 0x0df2 ||   // DualSense, DualSense Edge
+         d->product_id == 0x05c4 || d->product_id == 0x09cc))    // DualShock4 v1, v2
+      match = true;
+    if (match) return d;
   }
   return nullptr;
 }
@@ -572,31 +601,36 @@ void sendMicLedRaw(uni_hid_device_t* d, bool on) {
 
 void outApplyCb(void* ctx) {
   outQueued = false;
-  uni_hid_device_t* d = findDualSense();
+  uni_hid_device_t* d = findController();
   if (!d) return;
   unsigned long now = millis();
 
 #if ENABLE_MIC_LED
-  if (micLedResend > 0) { sendMicLedRaw(d, silentMode); micLedResend--; return; }
+  // mic LED ham 0x31 raporu DS5'e özgüdür; DS4'te asla gönderilmez.
+  if (isDS5() && micLedResend > 0) { sendMicLedRaw(d, silentMode); micLedResend--; return; }
 #endif
 
 #if ENABLE_ADAPTIVE_TRIGGERS
-  if (trigLDirty) { ds5_set_adaptive_trigger_effect(d, UNI_ADAPTIVE_TRIGGER_TYPE_LEFT,  &dTrigL); trigLDirty = false; return; }
-  if (trigRDirty) { ds5_set_adaptive_trigger_effect(d, UNI_ADAPTIVE_TRIGGER_TYPE_RIGHT, &dTrigR); trigRDirty = false; return; }
+  if (isDS5()) {                       // adaptive trigger yalnız DualSense
+    if (trigLDirty) { ds5_set_adaptive_trigger_effect(d, UNI_ADAPTIVE_TRIGGER_TYPE_LEFT,  &dTrigL); trigLDirty = false; return; }
+    if (trigRDirty) { ds5_set_adaptive_trigger_effect(d, UNI_ADAPTIVE_TRIGGER_TYPE_RIGHT, &dTrigR); trigRDirty = false; return; }
+  }
 #endif
 
   if (dLbR != sLbR || dLbG != sLbG || dLbB != sLbB) {
-    uni_hid_parser_ds5_set_lightbar_color(d, dLbR, dLbG, dLbB);
+    if (isDS5()) uni_hid_parser_ds5_set_lightbar_color(d, dLbR, dLbG, dLbB);  // lightbar her ikisinde de var
+    else         uni_hid_parser_ds4_set_lightbar_color(d, dLbR, dLbG, dLbB);
     sLbR = dLbR; sLbG = dLbG; sLbB = dLbB; return;
   }
-  if (dPlayerMask != sPlayerMask) {
+  if (isDS5() && dPlayerMask != sPlayerMask) {     // player numara LED'leri yalnız DualSense'te
     uni_hid_parser_ds5_set_player_leds(d, dPlayerMask);
     sPlayerMask = dPlayerMask; return;
   }
   bool rumbleChanged = (dWeak != sWeak || dStrong != sStrong);
   bool rumbleRefresh = (now - lastRumbleSend >= RUMBLE_REFRESH_MS) && (dWeak > 0 || dStrong > 0);
   if (rumbleChanged || rumbleRefresh || rumbleResend > 0) {
-    uni_hid_parser_ds5_play_dual_rumble(d, 0, RUMBLE_DURATION_MS, dWeak, dStrong);
+    if (isDS5()) uni_hid_parser_ds5_play_dual_rumble(d, 0, RUMBLE_DURATION_MS, dWeak, dStrong);  // rumble her ikisinde de var
+    else         uni_hid_parser_ds4_play_dual_rumble(d, 0, RUMBLE_DURATION_MS, dWeak, dStrong);
     // Değer değiştiyse: STOP (0,0) ise paket kaybına karşı yinele; değilse yinelemeyi sıfırla.
     // Aynı değerde tekrar GÖNDERME (yineleme yok) -> sabit/dalgalanmasız titreşim.
     if (rumbleChanged) rumbleResend = (dWeak == 0 && dStrong == 0) ? 3 : 0;
@@ -615,13 +649,13 @@ void requestOutput(unsigned long now) {
   bool rumbleRefresh = (now - lastRumbleSend >= RUMBLE_REFRESH_MS) && (dWeak > 0 || dStrong > 0);
   bool pending =
 #if ENABLE_MIC_LED
-      (micLedResend > 0) ||
+      (isDS5() && micLedResend > 0) ||
 #endif
 #if ENABLE_ADAPTIVE_TRIGGERS
-      trigLDirty || trigRDirty ||
+      (isDS5() && (trigLDirty || trigRDirty)) ||
 #endif
       (dLbR != sLbR || dLbG != sLbG || dLbB != sLbB) ||
-      (dPlayerMask != sPlayerMask) ||
+      (isDS5() && (dPlayerMask != sPlayerMask)) ||
       (dWeak != sWeak || dStrong != sStrong) || rumbleRefresh || (rumbleResend > 0);
 
   if (!pending) return;
