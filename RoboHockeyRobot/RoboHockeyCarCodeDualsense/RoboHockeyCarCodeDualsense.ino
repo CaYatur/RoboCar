@@ -31,11 +31,16 @@
 
 #include <Bluepad32.h>
 #include <Adafruit_NeoPixel.h>
+#include <Preferences.h>   // NVS: hız/dönüş limiti kalıcı kaydı
+#include <esp_system.h>    // esp_reset_reason: brownout teşhisi
 #include <string.h>
 
 // Çekirdek BT fonksiyonları (lightbar/rumble/player/trigger) + run loop zamanlama
 extern "C" {
   #include <btstack_run_loop.h>
+  #include <gap.h>                       // gap_set_link_supervision_timeout (hızlı kopuş algılama)
+  #include <hci.h>                       // hci_send_cmd / hci_can_send_command_packet_now
+  #include <hci_cmd.h>                   // hci_write_link_supervision_timeout komut şablonu
   #include <uni_hid_device.h>
   #include <uni_utils.h>                 // uni_crc32_le: DS5 raporu için Bluepad32'nin KENDİ CRC'si
   #include <parser/uni_hid_parser_ds5.h>
@@ -101,6 +106,32 @@ int steerLimit          = 60;
 const int STEER_MIN     = 40;
 const int STEER_LIM_MAX = 255;
 const int STEER_STEP    = 16;
+
+// ----------------------------------------------------------------------------
+//  KALICI AYAR KAYDI (NVS / Preferences)
+//  speedLimit + steerLimit kapat-aç'ta korunur. BUILD_TAG her derlemede değişir
+//  (__DATE__/__TIME__); kayıtlı etiket tutmuyorsa kod YENİ YÜKLENMİŞ demektir ->
+//  ayarlar koddaki varsayılanlara döner. Yazma, ayar bittikten 1.5sn sonra
+//  TEK SEFER yapılır (NVS aşınmasını ve sürüş sırasında bloklamayı önler).
+// ----------------------------------------------------------------------------
+Preferences prefs;
+const char* BUILD_TAG = __DATE__ " " __TIME__;
+bool settingsDirty = false;
+const unsigned long SETTINGS_SAVE_DELAY_MS = 1500;
+
+// ----------------------------------------------------------------------------
+//  HIZLI KOPUŞ ALGILAMA (brownout/reset sonrası yeniden bağlanma)
+//  BT link supervision timeout varsayılanı 20 SANİYEDİR: ESP32 brownout'la
+//  resetlenince kumanda 20sn boyunca kendini "bağlı" sanır; bu sürede PS tuşu
+//  işe yaramaz ve kullanıcı kolu kapat-aç yapmak zorunda kalır. 2.5sn'ye
+//  indirince kumanda kopuşu hemen fark eder ve (DS4/DS5 davranışı) eşleşme
+//  anahtarı NVS'te durduğundan kendiliğinden / tek PS basışıyla geri bağlanır.
+//  Ek güvenlik: kumanda taraflı kopuşta da motorlar 20sn değil 2.5sn'de durur.
+//  Komut yalnız master rolünde geçer; slave kalınırsa sessizce reddedilir
+//  (zarar yok, gap_ varsayılanı da ayrıca ayarlanır).
+// ----------------------------------------------------------------------------
+const uint16_t LINK_SV_TIMEOUT_SLOTS = 4000;   // 4000 * 0.625ms = 2.5 sn
+volatile bool svTimeoutPending = false;        // bağlantı başına 1 kez gönderilir
 
 // ----------------------------------------------------------------------------
 //  DURUM
@@ -213,6 +244,7 @@ void onConnectedController(ControllerPtr ctl) {
     sLbR = sLbG = sLbB = 255;            // tüm çıkışları yeniden gönder
     sWeak = sStrong = 255;
     sPlayerMask = 0xFF; dPlayerMask = 0x01;
+    svTimeoutPending = true;             // bu bağlantı için kısa kopuş-algılama süresi yaz
 #if ENABLE_MIC_LED
     if (isDS5()) micLedResend = MIC_LED_RESENDS;   // mic LED yalnız DualSense'te
 #endif
@@ -228,7 +260,8 @@ void onDisconnectedController(ControllerPtr ctl) {
   if (myController == ctl) {
     myController = nullptr;
     ctlKind = CTL_NONE;
-    Serial.println("Kumanda baglantisi koptu.");
+    svTimeoutPending = false;
+    Serial.println("Kumanda baglantisi koptu. PS tusuyla yeniden baglanabilir.");
 #if ENABLE_ADAPTIVE_TRIGGERS
     trigInit = false; trigLDirty = trigRDirty = false;
 #endif
@@ -251,6 +284,25 @@ void setup() {
   Serial.println(" Bu satiri goruyorsan YENI kod yuklu demektir.");
   Serial.println("==================================================");
 
+  // Reset sebebi (brownout teşhisi: iki araç arasındaki farkı seri monitörden gör)
+  esp_reset_reason_t rr = esp_reset_reason();
+  Serial.printf("Reset sebebi: %d%s\n", (int)rr,
+                rr == ESP_RST_BROWNOUT ? "  *** BROWNOUT (besleme coktu!) ***" : "");
+
+  // --- Kalıcı ayarlar (NVS): aynı yazılım sürümüyse yükle, yeni yüklemeyse sıfırla ---
+  prefs.begin("robohockey", false);
+  if (prefs.getString("fwtag", "") == BUILD_TAG) {
+    speedLimit = constrain(prefs.getInt("speedLim", speedLimit), LIMIT_MIN, LIMIT_MAX);
+    steerLimit = constrain(prefs.getInt("steerLim", steerLimit), STEER_MIN, STEER_LIM_MAX);
+    Serial.printf("Kayitli ayarlar yuklendi: hiz=%d donus=%d\n", speedLimit, steerLimit);
+  } else {
+    prefs.clear();                       // eski sürümün kayıtlarını at, varsayılanlarla başla
+    prefs.putString("fwtag", BUILD_TAG);
+    prefs.putInt("speedLim", speedLimit);
+    prefs.putInt("steerLim", steerLimit);
+    Serial.println("Yeni yazilim yuklemesi: ayarlar varsayilana sifirlandi.");
+  }
+
   pinMode(LEFT_MOTOR_FWD, OUTPUT);  pinMode(LEFT_MOTOR_BWD, OUTPUT);
   pinMode(RIGHT_MOTOR_FWD, OUTPUT); pinMode(RIGHT_MOTOR_BWD, OUTPUT);
   ledcSetup(LEFT_PWM_CH,  pwmFreq, pwmResolution);
@@ -271,6 +323,11 @@ void setup() {
   Serial.printf("Bluepad32 firmware: %s\n", BP32.firmwareVersion());
   BP32.setup(&onConnectedController, &onDisconnectedController);
   BP32.enableVirtualDevice(false);
+  BP32.enableNewBluetoothConnections(true);   // reset sonrası kumanda her zaman geri bağlanabilsin
+  // BTstack varsayılan supervision timeout'u da kısalt (hci_init sonrası çağrılmalı;
+  // BP32.setup() init'i yaptığı için burada güvenli). Giden bağlantıları kapsar;
+  // gelen (PS tuşu) bağlantılar için ayrıca outApplyCb'de bağlantı başına HCI yazılır.
+  gap_set_link_supervision_timeout(LINK_SV_TIMEOUT_SLOTS);
 
   Serial.println("RoboHockey hazir. DualSense veya DualShock4 kumandayi eslestir.");
 }
@@ -292,6 +349,7 @@ void loop() {
   computeVisuals(now);     // hedef çıkışları hesaplar
   requestOutput(now);      // gönderimi BTstack görevine zamanlar (rate-limited)
   updateBuzzer(now);       // buzzer ton dizisi (bloklamaz)
+  persistSettings(now);    // ayar değiştiyse, ayar bittikten sonra NVS'e tek yazım
 
   delay(5);
 }
@@ -304,12 +362,14 @@ void handleController(ControllerPtr ctl) {
 
   uint8_t dp = ctl->dpad();
   if (dp && (now - lastDpadStep > 160)) {
+    int oldSpeed = speedLimit, oldSteer = steerLimit;
     if (dp & DPAD_UP)    speedLimit = min(LIMIT_MAX, speedLimit + LIMIT_STEP);
     if (dp & DPAD_DOWN)  speedLimit = max(LIMIT_MIN, speedLimit - LIMIT_STEP);
     if (dp & DPAD_RIGHT) steerLimit = min(STEER_LIM_MAX, steerLimit + STEER_STEP);
     if (dp & DPAD_LEFT)  steerLimit = max(STEER_MIN,     steerLimit - STEER_STEP);
     if (dp & (DPAD_UP | DPAD_DOWN))    { adjustMode = 1; lastAdjust = now; }  // hız
     if (dp & (DPAD_LEFT | DPAD_RIGHT)) { adjustMode = 2; lastAdjust = now; }  // dönüş
+    if (oldSpeed != speedLimit || oldSteer != steerLimit) settingsDirty = true;
     lastDpadStep = now;
   }
 
@@ -382,6 +442,18 @@ void handleController(ControllerPtr ctl) {
 #if ENABLE_ADAPTIVE_TRIGGERS
   if (isDS5()) updateDesiredTriggers(currentState, fwd, rev);   // adaptive trigger yalnız DualSense
 #endif
+}
+
+// ============================================================================
+//  AYAR KAYDI (NVS) - D-pad ayarı bittikten 1.5sn sonra tek yazım
+// ============================================================================
+void persistSettings(unsigned long now) {
+  if (!settingsDirty) return;
+  if (now - lastAdjust < SETTINGS_SAVE_DELAY_MS) return;   // hâlâ ayarlanıyor olabilir
+  prefs.putInt("speedLim", speedLimit);
+  prefs.putInt("steerLim", steerLimit);
+  settingsDirty = false;
+  Serial.printf("Ayarlar kaydedildi: hiz=%d donus=%d\n", speedLimit, steerLimit);
 }
 
 // ============================================================================
@@ -605,6 +677,20 @@ void outApplyCb(void* ctx) {
   if (!d) return;
   unsigned long now = millis();
 
+  // Bağlantı başına 1 kez: kopuş algılama süresini 20sn'den 2.5sn'ye indir.
+  // Slave roldeysek denetleyici komutu reddeder (zararsız); HCI meşgulse
+  // bayrak durur ve bir sonraki çevrimde yeniden denenir.
+  if (svTimeoutPending) {
+    if (d->conn.handle == UNI_BT_CONN_HANDLE_INVALID) {
+      svTimeoutPending = false;          // handle yok: gap_ varsayılanına bırak
+    } else if (hci_can_send_command_packet_now()) {
+      hci_send_cmd(&hci_write_link_supervision_timeout, d->conn.handle, LINK_SV_TIMEOUT_SLOTS);
+      svTimeoutPending = false;
+      Serial.println("[BT] Link supervision timeout 2.5sn yapildi (hizli kopus algilama).");
+      return;
+    }
+  }
+
 #if ENABLE_MIC_LED
   // mic LED ham 0x31 raporu DS5'e özgüdür; DS4'te asla gönderilmez.
   if (isDS5() && micLedResend > 0) { sendMicLedRaw(d, silentMode); micLedResend--; return; }
@@ -648,6 +734,7 @@ void requestOutput(unsigned long now) {
 
   bool rumbleRefresh = (now - lastRumbleSend >= RUMBLE_REFRESH_MS) && (dWeak > 0 || dStrong > 0);
   bool pending =
+      svTimeoutPending ||
 #if ENABLE_MIC_LED
       (isDS5() && micLedResend > 0) ||
 #endif
