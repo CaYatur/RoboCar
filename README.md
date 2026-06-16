@@ -1,6 +1,6 @@
 # RoboCar Ön İzleme
 
-![Robot](/Robot.png =50%x)
+![Robot](/Robot.png)
 
 # RoboCar
 
