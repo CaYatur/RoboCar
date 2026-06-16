@@ -1,3 +1,7 @@
+# RoboCar Ön İzleme
+
+![Robot](/Robot.png)
+
 # RoboCar
 
 ESP32 tabanlı, **iki ayrı yöntemle** kontrol edilebilen robot araç:
